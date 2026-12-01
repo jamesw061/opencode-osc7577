@@ -48,15 +48,18 @@ describe("sequences", () => {
     )
   })
 
-  test("keeps a report within the spec's 2048 byte minimum", () => {
-    const longest = report({ pid: 2147483647, time: 1795543200, argv: ["opencode", "--session", "x".repeat(128)] }, token)
-    expect(Buffer.byteLength(longest)).toBeLessThan(2048)
+  test("stays within the spec's 2048 byte minimum for a long id", () => {
+    const sequence = report({ pid: 2147483647, time: 1795543200, argv: ["opencode", "--session", "a".repeat(128)] }, token)
+    expect(Buffer.byteLength(sequence)).toBeLessThanOrEqual(2048)
   })
 })
 
 describe("validToken", () => {
   test("accepts the spec's token", () => expect(validToken(token)).toBe(true))
-  test("rejects short tokens", () => expect(validToken("short")).toBe(false))
+  test("accepts the shortest allowed token", () => expect(validToken("a".repeat(22))).toBe(true))
+  test("accepts the longest allowed token", () => expect(validToken("a".repeat(64))).toBe(true))
+  test("rejects one character too few", () => expect(validToken("a".repeat(21))).toBe(false))
+  test("rejects one character too many", () => expect(validToken("a".repeat(65))).toBe(false))
   test("rejects out-of-charset tokens", () => expect(validToken("dummy-token-replace-me!")).toBe(false))
   test("rejects a missing token", () => expect(validToken(undefined)).toBe(false))
 })

@@ -3,134 +3,94 @@
 // back after it restarts.
 //
 // Only active when the terminal supplies OSC7577_TOKEN (feature detection per
-// the spec). Writes a single, complete OSC sequence per report to /dev/tty so
-// it cannot interleave with the renderer's frame writes.
+// the spec). Each emission is one complete sequence written with a single
+// synchronous write to /dev/tty, so it lands between the renderer's frames.
+//
+// The decision and formatting live in decide.ts; this file is the IO shell.
 
 import { Plugin } from "@opencode/plugin/tui"
-import { appendFileSync, closeSync, openSync, writeSync } from "node:fs"
-import { clear, report, validToken } from "./encode.ts"
+import { appendFileSync, closeSync, mkdirSync, openSync, statSync, truncateSync, writeSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { decide, format } from "./decide.ts"
+import { validToken } from "./encode.ts"
 
 const POLL_MS = 1000
+const DEBUG_DIR = join(tmpdir(), "opencode-osc7577")
+const DEBUG_LOG = join(DEBUG_DIR, "debug.log")
+const DEBUG_LIMIT = 256 * 1024
 
 function debug(message: string) {
   if (process.env.OSC7577_DEBUG !== "1") return
   try {
-    appendFileSync("/tmp/opencode/osc7577-debug.log", `${new Date().toISOString()} ${message}\n`)
+    mkdirSync(DEBUG_DIR, { recursive: true, mode: 0o700 })
+    try {
+      if (statSync(DEBUG_LOG).size > DEBUG_LIMIT) truncateSync(DEBUG_LOG, 0)
+    } catch {}
+    appendFileSync(DEBUG_LOG, `${new Date().toISOString()} ${message}\n`, { mode: 0o600 })
   } catch {}
 }
 
-interface Sink {
-  write(sequence: string): void
-  close(): void
-}
-
-function sink(): Sink | undefined {
-  let fd: number | undefined
+/**
+ * Opens the terminal for writing. /dev/tty bypasses the renderer's buffers;
+ * fd 1 is the same pty when there is no controlling terminal.
+ */
+function openTerminal(): { fd: number; close(): void } | undefined {
   try {
-    fd = openSync("/dev/tty", "w")
+    const fd = openSync("/dev/tty", "w")
+    return { fd, close: () => closeSync(fd) }
   } catch {
-    fd = undefined
+    return process.stdout.isTTY ? { fd: 1, close: () => {} } : undefined
   }
-  if (fd !== undefined) {
-    const handle = fd
-    return {
-      write(sequence) {
-        try {
-          writeSync(handle, sequence)
-        } catch {
-          // Terminal went away; the record dies with the process anyway.
-        }
-      },
-      close() {
-        try {
-          closeSync(handle)
-        } catch {}
-      },
-    }
-  }
-  if (process.stdout.isTTY) {
-    return {
-      write: (sequence) => void process.stdout.write(sequence),
-      close() {},
-    }
-  }
-  return undefined
 }
 
 export default Plugin.define({
   id: "local.osc7577",
   setup(context) {
     const token = process.env.OSC7577_TOKEN
-    debug(`setup pid=${process.pid} token=${token ? "present" : "absent"} tty=${process.stdout.isTTY}`)
     if (!validToken(token)) return
 
-    const write = sink()
-    debug(`writer=${write ? "ok" : "none"}`)
-    if (!write) return
+    const terminal = openTerminal()
+    if (!terminal) return
 
-    const pid = process.pid
-    const args = process.argv.slice(2)
-    // Resuming against a different server than the one the session lives on
-    // cannot work, and the built-in rule can't carry --server.
-    const remote = args.some((arg) => arg === "--server" || arg.startsWith("--server="))
-    const fallbackCwd = context.location?.directory
-    const now = () => Math.floor(Date.now() / 1000)
-
+    const remote = process.argv.slice(2).some((arg) => arg === "--server" || arg.startsWith("--server="))
     let last: string | undefined
-    let lastRoute: string | undefined
 
     const tick = () => {
       try {
         const route = context.ui.router.current()
-        const activeSession = (() => {
-          if (context.ui.tabs.enabled()) return context.ui.tabs.list().find((tab) => tab.active)?.sessionID
-          return route.type === "session" ? route.sessionID : undefined
-        })()
-        const routeKey = activeSession ? `session:${activeSession}` : route.type
-        if (routeKey !== lastRoute) {
-          debug(`route=${routeKey} tabs=${context.ui.tabs.enabled()}`)
-          lastRoute = routeKey
-        }
-        if (!activeSession || remote) {
-          // Off a conversation, or one Rex cannot safely relaunch: report nothing.
-          if (last !== undefined) {
-            write.write(clear(pid, now(), token))
-            last = undefined
-            debug("sent clear")
-          }
+        const sessionCwd = route.type === "session" && route.sessionID ? context.data.session.get(route.sessionID)?.location?.directory : undefined
+        const { key, sequence } = format(
+          decide({ route, sessionCwd, defaultCwd: context.location?.directory, remote }),
+          { pid: process.pid, time: Math.floor(Date.now() / 1000), token },
+        )
+        if (key === last) return
+        if (writeSync(terminal.fd, sequence) !== Buffer.byteLength(sequence)) {
+          debug("partial write, will retry")
           return
         }
-
-        const cwd = context.location?.directory ?? fallbackCwd
-        const key = `${activeSession}\u0000${cwd ?? ""}`
-        if (key === last) return
-
-        // Rex's built-in rule is `opencode --session <id>`: a bare program name
-        // and the long flag, so the report matches it exactly.
-        write.write(
-          report(
-            {
-              pid,
-              time: now(),
-              argv: ["opencode", "--session", activeSession],
-              cwd: cwd?.startsWith("/") ? cwd : undefined,
-            },
-            token,
-          ),
-        )
+        // Only a complete write may suppress the next one.
         last = key
-        debug(`sent report argv=${JSON.stringify(["opencode", "--session", activeSession])} cwd=${cwd}`)
+        debug(key === "clear" ? "sent clear" : "sent report")
       } catch (error) {
-        debug(`tick error ${String(error)}`)
+        debug(`tick failed: ${String(error)}`)
       }
     }
 
+    // Getting the terminal back can mean another program's report replaced ours.
+    const resumed = () => {
+      last = undefined
+      tick()
+    }
+
     tick()
+    process.on("SIGCONT", resumed)
     const timer = setInterval(tick, POLL_MS)
 
     return () => {
       clearInterval(timer)
-      write.close()
+      process.off("SIGCONT", resumed)
+      terminal.close()
     }
   },
 })
