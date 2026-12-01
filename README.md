@@ -88,3 +88,7 @@ kinds, never session ids, directories, or the token.
   plugin cannot distinguish from a quit.
 - Ctrl-Z suspends the TUI; while it is suspended the record stays, which is
   correct, and the `SIGCONT` report refreshes it on return.
+
+## License
+
+MIT, the same license as OpenCode.

@@ -1,10 +1,10 @@
 {
   "name": "opencode-osc7577",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "license": "MIT",
   "description": "Reports OpenCode's resume command with OSC 7577 so a terminal can restart the conversation",
+  "repository": "github:jamesw061/opencode-osc7577",
   "exports": {
     ".": "./index.ts",
     "./tui": "./tui.ts"
